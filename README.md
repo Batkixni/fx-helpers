@@ -1,120 +1,149 @@
-# fx-helpers — Standalone Out-of-Process AEX & OFX Helpers
+# fx-helpers
 
-> **Run After Effects (`.aex`) and OpenFX (`.ofx`) plug-ins from any language, any app, and any pipeline — without opening After Effects, DaVinci Resolve, or Nuke.**
+English | [繁體中文](./README.zh-TW.md)
 
-`fx-helpers` packages two crash-isolated Rust CLI workers (`aex-helper` & `ofx-helper`) behind **one unified `stdin/stdout` JSON-lines protocol**. Any host written in Go, Python, Node.js, C++, Rust, or Electron can spawn them, inspect plug-in parameters, and render RGBA frames immediately — with zero FFI glue and full crash protection.
+Out-of-process host workers for **Adobe After Effects (`.aex` / `.plugin`)** and **OpenFX 1.4 (`.ofx`)** image-effect plug-ins, unified behind a single `stdin`/`stdout` JSON-lines protocol (`protocol: 1`).
 
----
-
-## What You Can Build With This (可玩性與應用場景)
-
-Because both **After Effects (`.aex`)** and **OpenFX (`.ofx`)** speak the exact same `load` / `render` contract here, you can drop professional VFX plug-ins (Deep Glow, OLM, Pixel Sorter, Sapphire, Continuum, FilmConvert, open-source OFX, or your own custom plug-ins) into workflows that normally can't touch them:
-
-### 1. Live `.aex` / `.ofx` Dev Workbench & Hot-Reload Previewer
-- Pair with [**`Batkixni/aexlo-gui`**](https://github.com/Batkixni/aexlo-gui) (or your own UI) to shadow-copy and hot-reload `.aex` files on every compile without locking the Windows linker (`LNK1104`) and without restarting After Effects.
-- Tune parameters live on images or arbitrary-length videos (`ffmpeg`), export full-res PNG/MP4, and keep your host alive even when a plug-in under development segfaults.
-
-### 2. Bring AE & OFX Effects Into Photoshop (平面設計神器)
-- Many graphic/poster/esports designers bounce layers from Photoshop to After Effects just for Deep Glow, OLM, or Pixel Sorter.
-- **UXP Panel + Localhost Bridge**: Grab layer pixels via PS `imaging.getPixels()`, pipe to `aex-helper` / `ofx-helper`, and write back via `putPixels()`.
-- **Native `.8bf` Smart Filter Bridge**: Write a thin C++ `.8bf` filter that delegates rendering to `aex-helper` / `ofx-helper` — giving Photoshop **non-destructive Smart Filters** powered by AE + OFX ecosystems while isolating plug-in crashes outside PS.
-
-### 3. Real-Time Visuals & VJing in TouchDesigner
-- Drive `.aex` and `.ofx` parameters at 30–60fps using TouchDesigner's **Audio Reactive, MIDI, OSC, Kinect, or MediaPipe CHOPs**.
-- Connect via **Spout + OSC** (crash-proof for live shows) or a thin **TD C++ TOP** / **Script TOP** calling the helpers.
-
-### 4. Headless Batch Rendering, CI & Creative Coding Pipelines
-- Automate batch poster/video stylization from **Python, Go, Node.js, or PowerShell** — no GUI, no AE installation required on the machine.
-- Build automated visual regression tests or render farms for your own `.aex` / `.ofx` plug-ins.
-
-### 5. Custom Video Editors & Node Compositors
-- Drop both `aex-helper.exe` and `ofx-helper.exe` next to your editor binary (as done in EffectCraft) to instantly gain third-party AE + OFX plug-in compatibility without linking unsafe C/C++ plug-ins into your main process.
+Native VFX plug-ins are arbitrary C/C++ dynamic libraries with thread-affine state, custom memory allocators, and frequent segfaults or unhandled C++ exceptions across ABI boundaries. `fx-helpers` isolates plug-in execution inside disposable Rust worker processes so any host application — regardless of language or UI runtime — can load, inspect, and render `.aex` and `.ofx` effects without linking the AE/OFX C SDKs or risking host process stability.
 
 ---
 
-## Included Binaries
+## Technical Architecture
 
-| Binary | Format | Engine | Highlights |
-| :--- | :--- | :--- | :--- |
-| **`aex-helper.exe`** | After Effects (`.aex` / `.plugin`) | [`aexlo v0.3.0`](https://github.com/Batkixni/aexlo-gui) | `ping`, `load`, `render`, `button` (`PF_Cmd_USER_CHANGED_PARAM`), `dialog` (`PF_Cmd_DO_DIALOG`), persistent AEGP prefs (`AEXLO_PREFS_PATH`), optional CUDA (`EFFECTCRAFT_AEX_GPU=1`). |
-| **`ofx-helper.exe`** | OpenFX 1.4 (`.ofx` bundles) | `fx-ofx` (extracted from `effectcraft-ofx`) | `ping`, `scan` (`Common Files\OFX\Plugins`), `load`, `render`, `quit`; internal 32-bit float premultiplied RGBA pipeline; automatic child helper cleanup on exit. |
+### 1. Process Isolation & Wire Boundary
 
----
-
-## Unified JSON-Lines Protocol (`protocol: 1`)
-
-Send **one JSON object per line** on `stdin`, read **one JSON object per line** on `stdout`.
-
-### Commands
-
-```json
-{"op":"ping"}
-{"op":"scan"}
-{"op":"load","path":"C:/Path/To/Effect.aex"}
-{"op":"render","path":"C:/Path/To/Effect.aex","id":"","instance":1,"width":640,"height":360,"time":0.0,"fps":30.0,"params":[{"index":1,"aex":"float","value":5.0}],"pixels":"<base64 RGBA8>"}
-{"op":"button","path":"C:/Path/To/Effect.aex","instance":1,"index":23}
-{"op":"dialog","path":"C:/Path/To/Effect.aex","instance":1}
-{"op":"quit"}
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│ Host Application (Go / C++ / Rust / Python / UXP / TouchDesigner / ...) │
+│  - Owns UI, timeline, media I/O, parameter state, file watching         │
+│  - Never calls LoadLibrary / dlopen on third-party .aex / .ofx binaries │
+└───────────────────────────────┬─────────────────────────────────────────┘
+                                │ stdin / stdout (UTF-8 JSON Lines, 1 req → 1 resp)
+                                │ stderr (diagnostic / plug-in logs)
+                ┌───────────────┴───────────────┐
+                ▼                               ▼
+┌───────────────────────────────┐ ┌───────────────────────────────────────┐
+│ aex-helper.exe                │ │ ofx-helper.exe                        │
+│  - aexlo v0.3.0 (AE SDK host) │ │  - fx-ofx (OFX 1.4 CPU host)          │
+│  - Instance cache (keyed by   │ │  - fx-plugin-api (standalone v2 ABI)  │
+│    path + instance id)        │ │  - Registry + per-instance pool       │
+│  - catch_unwind per command   │ │  - Magic-checked FFI + catch_unwind   │
+│  - AEGP_PersistentDataSuite3  │ │  - 32-bit float premultiplied RGBA    │
+│    disk backing (env path)    │ │    internal render pipeline           │
+│  - Optional CUDA GPU path     │ │  - Child process cleanup on shutdown  │
+└───────────────────────────────┘ └───────────────────────────────────────┘
 ```
 
-### Parameter Kinds Returned by `load` / `scan`
+- **Crash Containment**: Every request runs inside `std::panic::catch_unwind`. If a native plug-in triggers a hardware fault (`SIGSEGV` / `ACCESS_VIOLATION`) or aborts across FFI, only the helper process terminates; the host detects EOF on `stdout`, preserves user state, and respawns a clean worker on the next frame.
+- **Zero-Lock Reloading**: Because plug-ins are loaded in a child process, hosts on Windows can shadow-copy `.aex`/`.ofx` binaries to a temp directory and restart the worker without holding a `LoadLibrary` file lock on compiler/linker outputs.
+- **Zero-Unsafe Helper Binaries**: Both `aex-helper` and `ofx-helper` enforce `#![forbid(unsafe_code)]`. All C-ABI/FFI `unsafe` code is confined strictly inside `aexlo` and `crates/fx-ofx`.
 
-| `type` / `aex` | Fields | Notes |
+### 2. Pixel & Color Pipeline
+
+| Stage | `aex-helper` (`.aex`) | `ofx-helper` (`.ofx`) |
 | :--- | :--- | :--- |
-| `slider` (`float` / `fixed` / `int`) | `default`, `min`, `max`, `decimals`, `integer` | Pass `value` in `render` |
-| `angle` | `default` | Degrees; pass `value` |
-| `checkbox` | `default` | Pass `value` (`0` or `1`) |
-| `popup` | `options`, `default` | 0-based index; pass `value` |
-| `point` | `default: [x, y]` (normalized `0..1`) | Pass pixel `x`, `y` in `render` |
-| `point3` | `default: [x, y, z]` | Pass `x`, `y`, `z` |
-| `color` | `default: [r, g, b, a]` (`0..1`) | Pass `r`, `g`, `b`, `a` |
-| `button` (`aex-helper`) | `index`, `name` | Trigger via `{"op":"button", ...}` |
-| `text` (`ofx-helper`) | `default` | Pass `text` |
+| Wire Input | Base64 straight 8-bit RGBA (`row-major`, top-down) | Base64 straight 8-bit RGBA (`row-major`, top-down) |
+| Internal Buffer | `aexlo::Layer<Depth8>` (or CUDA GPU world when `EFFECTCRAFT_AEX_GPU=1`) | Premultiplied `f32` RGBA (`Vec<[f32; 4]>`, full 32 bpc float) |
+| Render Path | `aexlo` automatic dispatch: GPU → SmartRender → Legacy | OFX `BeginSequenceRender` → `Render` → `EndSequenceRender` |
+| Wire Output | Straight 8-bit RGBA (Base64) | Unpremultiplied & clamped straight 8-bit RGBA (Base64) |
+| Max Frame Size | `4096 × 4096` (64 MiB raw) | `8192 × 8192` (256 MiB raw) |
+
+### 3. Workspace Crate Structure
+
+```text
+fx-helpers/
+├── crates/
+│   ├── fx-plugin-api/   # Standalone v2 effect plug-in traits & manifest schema
+│   │                    # (PluginManifest, PluginParam, PluginFrame, PluginHost, EffectPlugin)
+│   ├── fx-ofx/          # Standalone OpenFX 1.4 CPU host (FFI, property/param/clip/memory/
+│   │                    # multithread suites, bundle discovery, crash blocklist, child cleanup)
+│   ├── ofx-helper/      # Out-of-process JSON-lines CLI wrapping fx-ofx
+│   └── aex-helper/      # Out-of-process JSON-lines CLI wrapping aexlo v0.3.0
+└── .github/workflows/
+    └── release.yml      # Tag-triggered Windows x64 release build
+```
+
+- **`fx-plugin-api`** decouples `fx-ofx` from any specific host editor engine, exposing only the minimal manifest, flattened parameter buffer, and `PluginHost` / `EffectPlugin` traits.
+- **`aex-helper`** implements `aexlo::AppHost` with `is_render_engine() = false`, exposes `PF_Cmd_DO_DIALOG` (`dialog`) and `PF_Cmd_USER_CHANGED_PARAM` (`button`), and forwards `AEXLO_PREFS_PATH` so `AEGP_PersistentDataSuite3` persists plug-in preferences and vendor license records to disk across worker restarts.
+
+---
+
+## Protocol Specification (`protocol: 1`)
+
+Each request is a single newline-delimited JSON object written to `stdin`; each response is a single newline-delimited JSON object read from `stdout`.
+
+### Requests
+
+| `op` | Supported By | Required Fields | Behavior |
+| :--- | :--- | :--- | :--- |
+| `ping` | Both | — | Returns `{"ok":true,"protocol":1,"name":"aex-helper"\|"ofx-helper"}`. |
+| `scan` | `ofx-helper` | — | Scans standard OS OFX directories (`C:\Program Files\Common Files\OFX\Plugins`, etc.) and returns all discovered effect manifests. |
+| `load` | Both | `path` | Loads an `.aex` file or `.ofx` bundle/directory and returns `{"ok":true,"effects":[...]}` with normalized parameter descriptors. |
+| `render` | Both | `width`, `height`, `pixels`, (`path` or `id`) | Renders one frame at `time` (seconds) and `fps` with `params` overrides. Returns `{"ok":true,"width":W,"height":H,"pixels":"<base64>"}`. |
+| `button` | `aex-helper` | `path`, `instance`, `index` | Dispatches `PF_Cmd_USER_CHANGED_PARAM` for a `button` parameter. |
+| `dialog` | `aex-helper` | `path`, `instance` | Dispatches `PF_Cmd_DO_DIALOG` (the effect's Options dialog). |
+| `quit` | Both | — | Flushes state, terminates plug-in helper child processes (`fx_ofx::shutdown`), and exits cleanly. |
+
+### Normalized Parameter Schema
+
+Both helpers emit a consistent parameter descriptor array inside `effects[].params`:
+
+| `type` | `aex` Tag | Descriptor Fields | Render Payload Fields |
+| :--- | :--- | :--- | :--- |
+| `slider` | `float` / `fixed` / `int` | `default`, `min`, `max`, `decimals`, `integer` | `value` (`f64`) |
+| `angle` | `angle` | `default` | `value` (`f64`, degrees) |
+| `checkbox` | `checkbox` | `default` (`bool`) | `value` (`0` or `1`) |
+| `popup` | `popup` | `options` (`string[]`), `default` (0-based) | `value` (0-based index) |
+| `point` | `point` | `default: [x, y]` (normalized `0..1`) | `x`, `y` (pixel coordinates) |
+| `point3` | `point3` | `default: [x, y, z]` | `x`, `y`, `z` |
+| `color` | `color` | `default: [r, g, b, a]` (`0..1`) | `r`, `g`, `b`, `a` (`0..1`) |
+| `button` | `button` | `index`, `name` (`aex-helper` only) | Triggered via `op: "button"` |
+| `text` | `text` | `default` (`ofx-helper` only) | `text` (`string`) |
 
 ### Environment Variables
 
-- `AEXLO_PREFS_PATH` (`aex-helper`): Path to persist `AEGP_PersistentDataSuite3` entries across runs (e.g. `%APPDATA%\aexlo-gui\aegp_prefs.tsv`), allowing legitimately licensed plug-ins that store preferences in AEGP prefs to retain state across restarts.
-- `EFFECTCRAFT_AEX_GPU=1` (`aex-helper`): Enable `aexlo`'s CUDA GPU render path when supported by the plug-in and driver.
+- `AEXLO_PREFS_PATH` (`aex-helper`): File path for persistent `AEGP_PersistentDataSuite3` storage (tab-delimited hex key-value file). When unset, preferences remain in-memory only.
+- `EFFECTCRAFT_AEX_GPU=1` (`aex-helper`): Enables `aexlo`'s dynamic CUDA GPU render path (`cudarc`). Disabled by default to avoid driver-level crashes on systems without compatible CUDA runtimes.
 
 ---
 
-## Quick Test (PowerShell)
+## Where This Project Can Be Embedded
 
-```powershell
-# Verify both helpers respond to the unified protocol
-@('{"op":"ping"}','{"op":"quit"}') | .\aex-helper.exe
-@('{"op":"ping"}','{"op":"quit"}') | .\ofx-helper.exe
+Because the integration surface is strictly `stdin`/`stdout` JSON lines with no C/FFI bindings required on the host side, `fx-helpers` fits directly into:
 
-# Scan all installed OpenFX plug-ins on your machine
-@('{"op":"scan"}','{"op":"quit"}') | .\ofx-helper.exe
-
-# Inspect parameters of an After Effects .aex plug-in
-@('{"op":"load","path":"C:/AEX/Deep Glow.aex"}','{"op":"quit"}') | .\aex-helper.exe
-```
+1. **Standalone Plug-in Dev Workbenches** (e.g., [`Batkixni/aexlo-gui`](https://github.com/Batkixni/aexlo-gui)): Real-time parameter UI, shadow-copy `.aex` hot-reload, video timeline scrubbing, and offline MP4/PNG export without launching After Effects.
+2. **Non-Linear Video Editors & Compositors**: Drop-in out-of-process backend for third-party `.aex` and `.ofx` effects (identical to EffectCraft's out-of-process architecture).
+3. **Adobe Photoshop Bridges**:
+   - *UXP Panel + Localhost Daemon*: Reads layer pixels via `imaging.getPixels()`, forwards to `aex-helper` / `ofx-helper`, writes back via `imaging.putPixels()`.
+   - *Thin `.8bf` Smart Filter Proxy*: Delegates `FilterRecord` pixel buffers to the helpers so Photoshop gains Smart Filter support for AE/OFX plug-ins without risking PS crashes.
+4. **TouchDesigner Bridges**:
+   - *External Spout + OSC Bridge*: Receives GPU textures via Spout and CHOP modulation via OSC, applying `.aex`/`.ofx` effects out-of-process for crash-safe live visuals.
+   - *C++ TOP / Script TOP*: Drives `aex-helper` or `ofx-helper` from a custom TouchDesigner operator.
+5. **Headless Automation & CI Pipelines**: Scriptable frame rendering from Python, Go, Node.js, or shell scripts for batch asset generation, visual regression testing, and plug-in compatibility sweeps.
 
 ---
 
-## Build from Source
+## Building & Testing
 
-**Prerequisites**: Rust `1.99+` (Windows x64 or macOS arm64; LLVM/Clang in `PATH` for `bindgen` on Windows).
+**Requirements**: Rust `1.99+` (Windows x64 or macOS arm64; LLVM/Clang in `PATH` on Windows for `after-effects-sys` bindgen).
 
 ```powershell
 cargo build --release --bins
 ```
 
-Outputs:
+Produced binaries:
 - `target/release/aex-helper.exe`
 - `target/release/ofx-helper.exe`
 
+Smoke test:
+
+```powershell
+@('{"op":"ping"}','{"op":"quit"}') | .\target\release\aex-helper.exe
+@('{"op":"ping"}','{"op":"quit"}') | .\target\release\ofx-helper.exe
+```
+
 ---
-
-## Workspace Crates
-
-- `crates/fx-plugin-api` — Minimal standalone effect plug-in API (`PluginManifest`, `PluginFrame`, `EffectPlugin`, `PluginHost`).
-- `crates/fx-ofx` — Standalone OpenFX 1.4 CPU host extracted from `effectcraft-ofx`.
-- `crates/ofx-helper` — Out-of-process JSON-lines CLI for `.ofx` bundles.
-- `crates/aex-helper` — Out-of-process JSON-lines CLI for `.aex` plug-ins.
 
 ## License
 
-Licensed under the [MIT License](./LICENSE).
+[MIT](./LICENSE)
