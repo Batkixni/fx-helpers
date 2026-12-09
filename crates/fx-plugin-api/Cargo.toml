@@ -1,0 +1,10 @@
+[package]
+name = "fx-plugin-api"
+description = "Lightweight standalone effect plug-in API shared by fx-ofx and ofx-helper."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { workspace = true }

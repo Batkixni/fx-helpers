@@ -1,0 +1,16 @@
+[package]
+name = "aex-helper"
+description = "Out-of-process After Effects (.aex) helper speaking the unified JSON-lines protocol."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aexlo = { git = "https://github.com/Batkixni/aexlo-gui", rev = "2944ec0" }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints.rust]
+unsafe_code = "forbid"
